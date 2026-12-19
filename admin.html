@@ -136,6 +136,15 @@
         .sr-row { display: flex; justify-content: space-between; margin-bottom: 4px; align-items: center; }
         .sr-label { color: #666; }
         .sr-value { font-weight: bold; color: #2d3748; }
+        .settlement-modal-overlay { display: none; position: fixed; inset: 0; z-index: 1000; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, 0.55); }
+        .settlement-modal-content { width: 100%; max-width: 420px; padding: 20px; border-radius: 14px; background: white; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2); }
+        .settlement-modal-content h2 { margin: 0 0 10px; font-size: 1.1rem; }
+        .settlement-modal-summary { padding: 12px; border-radius: 8px; background: #f8f9fa; }
+        .settlement-modal-summary .sr-row:last-child { margin-bottom: 0; }
+        .settlement-modal-actions { display: flex; gap: 8px; margin-top: 16px; }
+        .settlement-modal-actions button { flex: 1; padding: 11px; border: 0; border-radius: 8px; color: white; font-weight: bold; cursor: pointer; }
+        .btn-settlement-cancel { background: #6c757d; }
+        .btn-settlement-save { background: #28a745; }
     </style>
 </head>
 <body>
@@ -225,6 +234,22 @@
     </div>
 </div>
 
+<div id="settlementModal" class="settlement-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="settlementModalTitle" onclick="handleSettlementModalBackdrop(event)">
+    <div class="settlement-modal-content">
+        <h2 id="settlementModalTitle">정산완료 기록</h2>
+        <p>아래 정산 내역을 저장하시겠습니까?</p>
+        <div class="settlement-modal-summary">
+            <div class="sr-row"><span class="sr-label">기간</span><span id="settlementModalPeriod" class="sr-value"></span></div>
+            <div class="sr-row"><span class="sr-label">정산 인원</span><span id="settlementModalPeople" class="sr-value"></span></div>
+            <div class="sr-row"><span class="sr-label">정산 금액</span><span id="settlementModalAmount" class="sr-value"></span></div>
+        </div>
+        <div class="settlement-modal-actions">
+            <button type="button" class="btn-settlement-cancel" onclick="closeSettlementModal()">취소</button>
+            <button type="button" class="btn-settlement-save" onclick="saveSettlementRecord()">정산 기록 저장</button>
+        </div>
+    </div>
+</div>
+
 <script>
     const GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbxbvm2m3U9F1gmSee8gg-BMuApUDta1pLUoVQt9V6h0MipamOkPh71gqMQWCPGjqzF7bA/exec";
     // 구글 스프레드시트 원본 보기 주소 (필요시 실제 시트 주소로 교체 가능)
@@ -235,6 +260,8 @@
     const BANK_ACCOUNT = "카카오뱅크 7942-25-80482 (예금주: 한용섭)";
     const SETTLEMENT_KEY = "lastSettlementDate";
     const SETTLEMENT_RECORDS_KEY = "settlementRecords";
+    const SETTLEMENT_AMOUNT_PER_PERSON = 9000;
+    let pendingSettlementRecord = null;
 
     function getLocalDateStr(date) {
         const d = date || new Date();
@@ -307,7 +334,16 @@
     }
 
     function processAndRenderData(start, end, rawData) {
-        const parsedData = rawData.map(item => {
+        const parsedData = normalizeSheetData(rawData);
+        const filteredData = parsedData.filter(item => item.createdAt >= start && item.createdAt <= end);
+        filteredData.sort((a, b) => new Date(String(b.time).replace(/-/g, '/')) - new Date(String(a.time).replace(/-/g, '/')));
+
+        currentFetchedData = filteredData;
+        renderList(filteredData);
+    }
+
+    function normalizeSheetData(rawData) {
+        return rawData.map(item => {
             let name = item.name || item.Name || item["예약자명"] || item["이름"] || "무명";
             let phone = item.phone || item.Phone || item["연락처"] || item["전화번호"] || "-";
             let timeStr = item.time || item.Time || item.createdAt || item["시간"] || "";
@@ -332,12 +368,6 @@
                 createdAt: datePart
             };
         });
-
-        const filteredData = parsedData.filter(item => item.createdAt >= start && item.createdAt <= end);
-        filteredData.sort((a, b) => new Date(String(b.time).replace(/-/g, '/')) - new Date(String(a.time).replace(/-/g, '/')));
-        
-        currentFetchedData = filteredData;
-        renderList(filteredData);
     }
 
     async function insertReservationToSheet() {
@@ -473,6 +503,77 @@
             display.innerText = '기록 없음';
             display.style.color = '#e53e3e';
         }
+    }
+
+    function openSettlementModal() {
+        const startDate = document.getElementById('startDate').value;
+        const endDate = document.getElementById('endDate').value;
+
+        if (!startDate || !endDate || startDate > endDate) {
+            alert("정산 기간을 올바르게 선택해주세요.");
+            return;
+        }
+        if (cachedSheetData.length === 0) {
+            alert("먼저 구글시트 조회를 완료해주세요.");
+            return;
+        }
+
+        const periodData = normalizeSheetData(cachedSheetData).filter(item =>
+            item.createdAt >= startDate &&
+            item.createdAt <= endDate &&
+            item.status !== "취소건"
+        );
+        if (periodData.length === 0) {
+            alert("선택한 기간에 정산할 예약 내역이 없습니다.");
+            return;
+        }
+
+        const people = periodData.reduce((total, item) => {
+            const count = parseInt(String(item.count).replace(/[^0-9]/g, ''), 10);
+            return total + (Number.isNaN(count) ? 0 : count);
+        }, 0);
+        const amount = people * SETTLEMENT_AMOUNT_PER_PERSON;
+        pendingSettlementRecord = {
+            startDate: startDate,
+            endDate: endDate,
+            people: people,
+            amount: amount,
+            createdAt: new Date().toISOString()
+        };
+        document.getElementById('settlementModalPeriod').innerText = `${startDate} ~ ${endDate}`;
+        document.getElementById('settlementModalPeople').innerText = `${people}명`;
+        document.getElementById('settlementModalAmount').innerText = `${amount.toLocaleString()}원`;
+        document.getElementById('settlementModal').style.display = 'flex';
+    }
+
+    function saveSettlementRecord() {
+        if (!pendingSettlementRecord) return;
+        try {
+            const records = JSON.parse(localStorage.getItem(SETTLEMENT_RECORDS_KEY) || "[]");
+            if (!Array.isArray(records)) {
+                throw new Error("정산 기록 형식이 올바르지 않습니다.");
+            }
+            records.push(pendingSettlementRecord);
+            localStorage.setItem(SETTLEMENT_RECORDS_KEY, JSON.stringify(records));
+            localStorage.setItem(SETTLEMENT_KEY, pendingSettlementRecord.endDate);
+        } catch (error) {
+            alert("정산 기록 저장에 실패했습니다: " + error.message);
+            return;
+        }
+
+        closeSettlementModal();
+        displayLastSettlementDate();
+        displaySettlementRecords();
+        alert("정산 기록이 저장되었습니다.");
+    }
+
+    function closeSettlementModal() {
+        document.getElementById('settlementModal').style.display = 'none';
+        pendingSettlementRecord = null;
+    }
+
+    function handleSettlementModalBackdrop(event) {
+        if (event.target.id === 'settlementModal') closeSettlementModal();
     }
 
     function displaySettlementRecords() {
