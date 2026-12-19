@@ -235,6 +235,7 @@
     const BANK_ACCOUNT = "카카오뱅크 7942-25-80482 (예금주: 한용섭)";
     const SETTLEMENT_KEY = "lastSettlementDate";
     const SETTLEMENT_RECORDS_KEY = "settlementRecords";
+    const SETTLEMENT_AMOUNT_PER_PERSON = 20000;
 
     function getLocalDateStr(date) {
         const d = date || new Date();
@@ -307,7 +308,16 @@
     }
 
     function processAndRenderData(start, end, rawData) {
-        const parsedData = rawData.map(item => {
+        const parsedData = normalizeSheetData(rawData);
+        const filteredData = parsedData.filter(item => item.createdAt >= start && item.createdAt <= end);
+        filteredData.sort((a, b) => new Date(String(b.time).replace(/-/g, '/')) - new Date(String(a.time).replace(/-/g, '/')));
+
+        currentFetchedData = filteredData;
+        renderList(filteredData);
+    }
+
+    function normalizeSheetData(rawData) {
+        return rawData.map(item => {
             let name = item.name || item.Name || item["예약자명"] || item["이름"] || "무명";
             let phone = item.phone || item.Phone || item["연락처"] || item["전화번호"] || "-";
             let timeStr = item.time || item.Time || item.createdAt || item["시간"] || "";
@@ -332,12 +342,6 @@
                 createdAt: datePart
             };
         });
-
-        const filteredData = parsedData.filter(item => item.createdAt >= start && item.createdAt <= end);
-        filteredData.sort((a, b) => new Date(String(b.time).replace(/-/g, '/')) - new Date(String(a.time).replace(/-/g, '/')));
-        
-        currentFetchedData = filteredData;
-        renderList(filteredData);
     }
 
     async function insertReservationToSheet() {
@@ -473,6 +477,64 @@
             display.innerText = '기록 없음';
             display.style.color = '#e53e3e';
         }
+    }
+
+    function openSettlementModal() {
+        const startDate = document.getElementById('startDate').value;
+        const endDate = document.getElementById('endDate').value;
+
+        if (!startDate || !endDate || startDate > endDate) {
+            alert("정산 기간을 올바르게 선택해주세요.");
+            return;
+        }
+        if (cachedSheetData.length === 0) {
+            alert("먼저 구글시트 조회를 완료해주세요.");
+            return;
+        }
+
+        const periodData = normalizeSheetData(cachedSheetData).filter(item =>
+            item.createdAt >= startDate &&
+            item.createdAt <= endDate &&
+            item.status !== "취소건"
+        );
+        if (periodData.length === 0) {
+            alert("선택한 기간에 정산할 예약 내역이 없습니다.");
+            return;
+        }
+
+        const people = periodData.reduce((total, item) => {
+            const count = parseInt(String(item.count).replace(/[^0-9]/g, ''), 10);
+            return total + (Number.isNaN(count) ? 0 : count);
+        }, 0);
+        const amount = people * SETTLEMENT_AMOUNT_PER_PERSON;
+        const message =
+            `${startDate} ~ ${endDate} 정산을 기록하시겠습니까?\n` +
+            `인원: ${people}명\n금액: ${amount.toLocaleString()}원`;
+
+        if (!confirm(message)) return;
+
+        try {
+            const records = JSON.parse(localStorage.getItem(SETTLEMENT_RECORDS_KEY) || "[]");
+            if (!Array.isArray(records)) {
+                throw new Error("정산 기록 형식이 올바르지 않습니다.");
+            }
+            records.push({
+                startDate: startDate,
+                endDate: endDate,
+                people: people,
+                amount: amount,
+                createdAt: new Date().toISOString()
+            });
+            localStorage.setItem(SETTLEMENT_RECORDS_KEY, JSON.stringify(records));
+            localStorage.setItem(SETTLEMENT_KEY, endDate);
+        } catch (error) {
+            alert("정산 기록 저장에 실패했습니다: " + error.message);
+            return;
+        }
+
+        displayLastSettlementDate();
+        displaySettlementRecords();
+        alert("정산 기록이 저장되었습니다.");
     }
 
     function displaySettlementRecords() {
